@@ -3,7 +3,7 @@
 // Cloud's stream to disk. Neither passes through the host as bytes, and Orca sets no size cap.
 import { randomUUID } from 'node:crypto'
 import { createReadStream, openAsBlob } from 'node:fs'
-import { open, realpath, stat, unlink, type FileHandle } from 'node:fs/promises'
+import { lstat, open, realpath, stat, unlink, type FileHandle } from 'node:fs/promises'
 import { basename, extname, resolve } from 'node:path'
 import { isCommittedAgentSessionAttachmentPath } from '../../shared/agent-session/agent-session-attachments'
 import {
@@ -177,6 +177,12 @@ async function downloadRefusal(
       )
 }
 
+async function stillNamesDownload(path: string, handle: FileHandle): Promise<boolean> {
+  const opened = await handle.stat({ bigint: true })
+  const current = await lstat(path, { bigint: true })
+  return opened.ino !== 0n && current.ino === opened.ino && current.dev === opened.dev
+}
+
 /** A downloaded file, streamed from Orca Cloud to where the bot asked or beside it under its own
  *  name; never over a file, and never left half-written. Orca Cloud passes Slack's bytes through as
  *  they come; when the stream breaks off (a long download outlives one request), the rest is asked
@@ -207,7 +213,8 @@ export async function saveDownload(
     )
   }
   const { path, handle } = await openDownload(cwd, out, file)
-  let saved = false
+  let complete = false
+  let ownsPath: boolean
   try {
     if (file.data !== undefined) {
       await handle.writeFile(Buffer.from(file.data, 'base64'))
@@ -218,14 +225,22 @@ export async function saveDownload(
     } else if (link) {
       await streamDownload(handle, file, link, request, source)
     }
-    saved = true
-    return toWslCallerPath(path)
+    complete = true
   } finally {
-    await handle.close()
-    if (!saved) {
+    // A retry can take the same name while the first request is still in flight.
+    ownsPath = await stillNamesDownload(path, handle).catch(() => false)
+    if (!complete && ownsPath) {
       await unlink(path).catch(() => {})
     }
+    await handle.close()
   }
+  if (!ownsPath) {
+    throw new RuntimeClientError(
+      'unavailable',
+      `Could not verify the download at ${path}. Check whether it was moved or replaced.`
+    )
+  }
+  return toWslCallerPath(path)
 }
 
 async function streamDownload(

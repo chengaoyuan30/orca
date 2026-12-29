@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { callAct } from './slack'
 import { SLACK_HANDLERS } from './slack'
+import { saveDownload } from './slack-action-files'
 
 const SLACK_REF = 'slack:T1:C1:1.0'
 
@@ -35,6 +36,27 @@ async function runRead(flags: Record<string, string>, result: unknown, cwd = tmp
 }
 
 describe('Slack reads', () => {
+  it.each([200, 503])(
+    'never claims or deletes a replacement when a download returns %i',
+    async (status) => {
+      const cwd = await mkdtemp(join(tmpdir(), 'slack-read-'))
+      const name = 'report.txt'
+      const target = join(cwd, name)
+      try {
+        const file = { id: 'F1', name, url: 'https://cloud.test/f/F1', ticket: 't1' }
+        const download = saveDownload(cwd, name, file, async () => {
+          await rename(target, join(cwd, 'first.part'))
+          await writeFile(target, 'replacement')
+          return new Response('first', { status })
+        })
+        await expect(download).rejects.toMatchObject({ code: 'unavailable' })
+        expect(await readFile(target, 'utf8')).toBe('replacement')
+      } finally {
+        await rm(cwd, { recursive: true, force: true })
+      }
+    }
+  )
+
   it('saves beside a stale file of the same name instead of leaving the old one to be read', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'slack-read-'))
     await writeFile(join(cwd, 'image.png'), 'stale')
